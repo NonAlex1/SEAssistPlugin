@@ -9,7 +9,7 @@ const { execFile, exec } = require('child_process');
 // Increment this integer each time proxy/server.js is changed.
 // The update checker reads this value from the raw GitHub file to decide
 // whether to apply an update.
-const VERSION = 3;
+const VERSION = 4;
 const UPDATE_URL = 'https://raw.githubusercontent.com/NonAlex1/SEAssistPlugin/main/proxy/server.js';
 
 function checkForUpdate() {
@@ -61,12 +61,12 @@ function findSfCli() {
   return null;
 }
 
-// Get access token from sf CLI for stored org
-function getSfToken(sfBin) {
+// Run an sf command with --json and return the parsed output
+function runSfJson(sfBin, args) {
   return new Promise((resolve, reject) => {
     // NO_COLOR + TERM=dumb prevent sf from injecting ANSI escape codes into --json output
     const env = { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0', TERM: 'dumb' };
-    execFile(sfBin, ['org', 'display', '--target-org', SF_ORG_ALIAS, '--json'], { env, shell: process.platform === 'win32' }, (err, stdout, stderr) => {
+    execFile(sfBin, [...args, '--json'], { env, shell: process.platform === 'win32' }, (err, stdout) => {
       try {
         // 1. Strip all ANSI/VT escape sequences (e.g. \x1b[0m injected by sf)
         // 2. Strip BOM (\uFEFF) and other C0/C1 control chars except \t \n \r
@@ -79,23 +79,38 @@ function getSfToken(sfBin) {
         const start = cleaned.indexOf('{');
         const end = cleaned.lastIndexOf('}');
         if (start === -1 || end === -1 || end <= start) {
-          return reject(new Error('No JSON object found in sf org display output'));
+          return reject(new Error(`No JSON object found in sf ${args.join(' ')} output`));
         }
-        const jsonStr = cleaned.slice(start, end + 1);
-        const result = JSON.parse(jsonStr);
-        const token = result?.result?.accessToken;
-        if (token) {
-          resolve(token);
-        } else {
-          reject(new Error('No accessToken field in sf org display result'));
-        }
+        resolve(JSON.parse(cleaned.slice(start, end + 1)));
       } catch (e) {
-        // Dump raw stdout (first 500 chars) so we can diagnose next time
-        const preview = JSON.stringify(stdout.slice(0, 500));
-        reject(new Error(`Failed to parse sf org display output: ${e.message} | stdout preview: ${preview}`));
+        // Never include stdout here: it can contain the access token
+        reject(new Error(`Failed to parse sf ${args.join(' ')} output`));
       }
     });
   });
+}
+
+// A real Salesforce session token starts with the org id: 00D...!...
+const isAccessToken = (t) => typeof t === 'string' && /^00D[A-Za-z0-9]+![A-Za-z0-9._]+$/.test(t);
+
+// Get access token from sf CLI for stored org
+async function getSfToken(sfBin) {
+  const target = ['--target-org', SF_ORG_ALIAS];
+  const display = (await runSfJson(sfBin, ['org', 'display', ...target]))?.result;
+
+  // The CLI keeps returning the old token after the refresh token expires,
+  // so only trust it when the org is actually connected.
+  const status = display?.connectedStatus;
+  if (status && status !== 'Connected') {
+    throw new Error(`Salesforce CLI login is not usable: ${status}`);
+  }
+
+  // Older CLIs include the token here; newer ones return "[REDACTED] ..."
+  if (isAccessToken(display?.accessToken)) return display.accessToken;
+
+  const shown = await runSfJson(sfBin, ['org', 'auth', 'show-access-token', ...target]);
+  if (isAccessToken(shown?.result?.accessToken)) return shown.result.accessToken;
+  throw new Error('No access token available from sf CLI');
 }
 
 const app = express();
@@ -160,7 +175,9 @@ app.post('/api/login/start', async (_req, res) => {
     loginInProgress = false;
     console.log('Re-used cached sf CLI token.');
     return;
-  } catch { /* no cached token — do full login */ }
+  } catch (e) {
+    console.log(`No usable cached token, opening browser login. ${e.message}`);
+  }
 
   // Full browser OAuth login — keep loginInProgress=true until token is stored
   execFile(sfBin, ['org', 'login', 'web',

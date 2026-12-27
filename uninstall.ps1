@@ -53,6 +53,16 @@ Get-Process -Name "node" -ErrorAction SilentlyContinue | Where-Object {
 # Give the OS a moment to release file handles
 Start-Sleep -Milliseconds 500
 
+# Remove this PC's certificate from the trust store
+if (Test-Path "$INSTALL\seassist-local.pem") {
+    & node "$INSTALL\server.js" --remove-cert
+    if ($LASTEXITCODE -eq 0) {
+        Write-OK "Certificate removed."
+    } else {
+        Write-Warn "Could not remove the certificate. Delete 'SE Assist Local Proxy' in certmgr.msc."
+    }
+}
+
 # Remove install directory
 if (Test-Path $INSTALL) {
     Remove-Item -Recurse -Force $INSTALL -ErrorAction SilentlyContinue

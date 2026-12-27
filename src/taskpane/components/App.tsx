@@ -2,6 +2,7 @@ import * as React from 'react';
 import { FluentProvider, webLightTheme, Spinner, Text, makeStyles, tokens } from '@fluentui/react-components';
 import { AuthSetup } from './AuthSetup';
 import { SEAssistForm } from './SEAssistForm';
+import { CertificateNotice } from './CertificateNotice';
 import { checkProxyHealth, clearTokenFromProxy } from '../services/sfApi';
 import { clearToken, getToken, setToken } from '../services/storage';
 
@@ -27,6 +28,7 @@ export const App: React.FC = () => {
   const [state, setState] = React.useState<AppState>('loading');
   const [sfCliAvailable, setSfCliAvailable] = React.useState(false);
   const [proxyPlatform, setProxyPlatform] = React.useState('');
+  const [certOutdated, setCertOutdated] = React.useState(false);
 
   const bootstrap = React.useCallback(async () => {
     setState('loading');
@@ -37,6 +39,7 @@ export const App: React.FC = () => {
     }
     setSfCliAvailable(!!health.sfCliAvailable);
     setProxyPlatform(health.platform ?? '');
+    setCertOutdated(!!health.certificate && health.certificate !== 'ok');
     if (health.authenticated) {
       setState('ready');
       return;
@@ -113,6 +116,7 @@ export const App: React.FC = () => {
   return (
     <FluentProvider theme={webLightTheme}>
       <div className={styles.root}>
+        {certOutdated && <CertificateNotice platform={proxyPlatform} />}
         {state === 'auth' ? (
           <AuthSetup sfCliAvailable={sfCliAvailable} platform={proxyPlatform} onAuthenticated={() => setState('ready')} />
         ) : (

@@ -1,15 +1,25 @@
-const express = require('express');
-const https = require('https');
-const cors = require('cors');
 const fs = require('fs');
+const os = require('os');
+const https = require('https');
 const path = require('path');
 const { execFile, exec } = require('child_process');
+
+// If a dependency refresh was interrupted halfway, put the old modules back
+// before anything below tries to load them.
+const MODULES_DIR = path.join(__dirname, 'node_modules');
+const OLD_MODULES_DIR = path.join(__dirname, 'node_modules.old');
+if (!fs.existsSync(MODULES_DIR) && fs.existsSync(OLD_MODULES_DIR)) {
+  fs.renameSync(OLD_MODULES_DIR, MODULES_DIR);
+}
+
+const express = require('express');
+const cors = require('cors');
 
 // ── Self-update ───────────────────────────────────────────────────────────────
 // Increment this integer each time proxy/server.js is changed.
 // The update checker reads this value from the raw GitHub file to decide
 // whether to apply an update.
-const VERSION = 4;
+const VERSION = 5;
 const UPDATE_URL = 'https://raw.githubusercontent.com/NonAlex1/SEAssistPlugin/main/proxy/server.js';
 
 function checkForUpdate() {
@@ -38,6 +48,137 @@ function checkForUpdate() {
   }).on('error', (err) => {
     console.error('[update] Check failed:', err.message);
   });
+}
+
+// ── Self-maintenance ──────────────────────────────────────────────────────────
+// Self-update only replaces this file, so installed copies also have to bring
+// their dependencies and Windows launcher up to date themselves. Nothing here
+// runs from a repository checkout.
+const PROXY_DIR = path.join(os.homedir(), '.seassist');
+const IS_INSTALLED = path.relative(PROXY_DIR, __dirname) === '';
+
+// Keep PACKAGE in step with proxy/package.json. Raise MIN_VERSIONS to make
+// installed proxies reinstall (and increment VERSION).
+const PACKAGE = {
+  name: 'se-assist-proxy',
+  version: '1.0.0',
+  private: true,
+  dependencies: { cors: '^2.8.5', express: '^4.22.3' },
+};
+const MIN_VERSIONS = {
+  express: '4.22.3',
+  'body-parser': '1.20.6',
+  'proxy-addr': '2.0.8',
+  qs: '6.16.0',
+};
+
+function isOlder(version, minimum) {
+  const a = version.split('.').map(Number);
+  const b = minimum.split('.').map(Number);
+  const i = a.findIndex((n, k) => n !== b[k]);
+  return i !== -1 && a[i] < b[i];
+}
+
+function isOutdated(modulesDir) {
+  return Object.entries(MIN_VERSIONS).some(([name, minimum]) => {
+    try {
+      const pkg = fs.readFileSync(path.join(modulesDir, name, 'package.json'), 'utf8');
+      return isOlder(JSON.parse(pkg).version, minimum);
+    } catch {
+      return true;
+    }
+  });
+}
+
+function run(file, args, options) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: 5 * 60 * 1000, windowsHide: true, ...options },
+      (err, _stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve()));
+  });
+}
+
+// launchd and Task Scheduler start us with a minimal PATH, so look for npm next
+// to the running node before relying on PATH.
+function runNpm(args, cwd) {
+  const nodeDir = path.dirname(process.execPath);
+  const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+  const env = { ...process.env, [pathKey]: `${nodeDir}${path.delimiter}${process.env[pathKey] || ''}` };
+  const cli = [
+    path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(nodeDir, '..', 'libexec', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ].find((file) => fs.existsSync(file));
+  if (cli) return run(process.execPath, [cli, ...args], { cwd, env });
+  const isWin = process.platform === 'win32';
+  return run(isWin ? 'npm.cmd' : 'npm', args, { cwd, env, shell: isWin });
+}
+
+let refreshing = false;
+
+// Install into a staging folder and swap it in only once it loads, so a failed
+// or offline install leaves the working modules untouched.
+async function refreshDependencies() {
+  if (!IS_INSTALLED || refreshing || !isOutdated(MODULES_DIR)) return;
+  refreshing = true;
+  const staging = path.join(__dirname, '.deps-staging');
+  const stagedModules = path.join(staging, 'node_modules');
+  const remove = (dir) => fs.rmSync(dir, { recursive: true, force: true });
+  try {
+    console.log('[deps] Updating dependencies…');
+    remove(staging);
+    fs.mkdirSync(staging);
+    fs.writeFileSync(path.join(staging, 'package.json'), JSON.stringify(PACKAGE, null, 2));
+    await runNpm(['install', '--omit=dev', '--no-audit', '--no-fund'], staging);
+    await run(process.execPath, ['-e', "require('express'); require('cors')"], { cwd: staging });
+    if (isOutdated(stagedModules)) throw new Error('registry did not provide the required versions');
+
+    remove(OLD_MODULES_DIR);
+    fs.renameSync(MODULES_DIR, OLD_MODULES_DIR);
+    try {
+      fs.renameSync(stagedModules, MODULES_DIR);
+    } catch (e) {
+      fs.renameSync(OLD_MODULES_DIR, MODULES_DIR);
+      throw e;
+    }
+    for (const file of ['package.json', 'package-lock.json']) {
+      fs.copyFileSync(path.join(staging, file), path.join(__dirname, file));
+    }
+    remove(OLD_MODULES_DIR);
+    remove(staging);
+    console.log('[deps] Dependencies updated.');
+    // launchd restarts us straight away. Elsewhere the new modules load at the
+    // next start, because an older Windows launcher would not restart us.
+    if (process.platform === 'darwin' && !loginInProgress) process.exit(0);
+  } catch (e) {
+    console.error('[deps] Update failed, will retry:', e.message);
+  } finally {
+    try { remove(staging); } catch {}
+    refreshing = false;
+  }
+}
+
+// Launchers written by earlier installers start node once and exit, which left
+// the proxy down after a self-update until the next sign-in. Keep these lines in
+// step with install.ps1.
+function repairWindowsLauncher() {
+  if (!IS_INSTALLED || process.platform !== 'win32') return;
+  const vbsPath = path.join(__dirname, 'run-proxy.vbs');
+  try {
+    if (!fs.existsSync(vbsPath) || fs.readFileSync(vbsPath, 'utf8').includes('Do While')) return;
+    fs.writeFileSync(vbsPath, [
+      'Set sh = CreateObject("WScript.Shell")',
+      'Set fso = CreateObject("Scripting.FileSystemObject")',
+      'cmd = Chr(34) & WScript.Arguments(0) & Chr(34) & " " & Chr(34) & WScript.Arguments(1) & Chr(34)',
+      'Do While fso.FileExists(WScript.Arguments(1))',
+      '    sh.Run cmd, 0, True',
+      '    WScript.Sleep 5000',
+      'Loop',
+      '',
+    ].join('\r\n'), 'ascii');
+    console.log('[launcher] Updated run-proxy.vbs.');
+  } catch (e) {
+    console.error('[launcher] Could not update run-proxy.vbs:', e.message);
+  }
 }
 
 const SF_ORG_ALIAS = 'seassist-plugin';
@@ -273,7 +414,6 @@ app.use('/api/sf', (req, res) => {
 
 // ── Start (HTTPS using PKI-signed certificate) ──────────────────────────────
 
-const PROXY_DIR = path.join(require('os').homedir(), '.seassist');
 const certFile  = path.join(PROXY_DIR, 'seassist.crt');
 const keyFile   = path.join(PROXY_DIR, 'seassist.key');
 
@@ -295,4 +435,8 @@ httpsServer.listen(PORT, '127.0.0.1', () => {
   // Check for update 10 s after startup (non-blocking), then every 6 hours
   setTimeout(checkForUpdate, 10_000);
   setInterval(checkForUpdate, 6 * 60 * 60 * 1000);
+
+  repairWindowsLauncher();
+  setTimeout(refreshDependencies, 30_000);
+  setInterval(refreshDependencies, 6 * 60 * 60 * 1000);
 });

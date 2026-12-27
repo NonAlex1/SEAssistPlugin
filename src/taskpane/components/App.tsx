@@ -60,6 +60,15 @@ export const App: React.FC = () => {
     bootstrap();
   }, [bootstrap]);
 
+  // The proxy restarts itself after an update, so reconnect without a click.
+  React.useEffect(() => {
+    if (state !== 'proxy-down') return;
+    const timer = setInterval(async () => {
+      if ((await checkProxyHealth()).ok) bootstrap();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [state, bootstrap]);
+
   const handleSignOut = async () => {
     await clearTokenFromProxy();
     await clearToken();
@@ -88,13 +97,13 @@ export const App: React.FC = () => {
           <Text size={500} weight="semibold">Proxy not running</Text>
           <div className={styles.errorBox}>
             <Text size={200}>
-              The SE Assist proxy server is not reachable. Please start it:
+              SE Assist can't reach its helper on your computer. It usually comes back by itself
+              within a minute.
             </Text>
           </div>
-          <Text size={200} style={{ fontFamily: 'monospace', background: '#f0f0f0', padding: '8px', borderRadius: '4px' }}>
-            cd SEAssistPlugin/proxy && npm install && node server.js
+          <Text size={200}>
+            If it doesn't, restart your computer. The helper starts automatically when you sign in.
           </Text>
-          <Text size={200}>Then click Retry.</Text>
           <button onClick={bootstrap} style={{ marginTop: 8 }}>Retry</button>
         </div>
       </FluentProvider>

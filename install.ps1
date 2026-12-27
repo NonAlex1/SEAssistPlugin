@@ -80,6 +80,9 @@ Write-OK "Installing proxy to $INSTALL ..."
 New-Item -ItemType Directory -Force -Path $INSTALL | Out-Null
 New-Item -ItemType Directory -Force -Path $LOGS    | Out-Null
 
+# Stop the task first, otherwise its launcher would restart the proxy.
+Stop-ScheduledTask -TaskName $TASK -ErrorAction SilentlyContinue
+
 # Kill any running proxy node.exe before overwriting files.
 # wscript.exe launches node as a detached process; Stop-ScheduledTask does
 # not reach it. Overwriting server.js while node has it open can produce a
@@ -161,12 +164,18 @@ $nodePath = (Get-Command node).Source
 
 # Write a tiny VBScript launcher — wscript.exe is a GUI subsystem host so it
 # never creates a console window or taskbar button.  Shell.Run with style 0
-# makes the child process (node) fully invisible too.
+# makes the child process (node) fully invisible too.  The script waits for node
+# and starts it again when it exits (e.g. after a self-update).
 # Use ASCII (no BOM) — VBScript compilation fails on UTF-8 BOM.
 $vbsPath = "$INSTALL\run-proxy.vbs"
 $vbsLines = @(
     'Set sh = CreateObject("WScript.Shell")',
-    'sh.Run Chr(34) & WScript.Arguments(0) & Chr(34) & " " & Chr(34) & WScript.Arguments(1) & Chr(34), 0, False'
+    'Set fso = CreateObject("Scripting.FileSystemObject")',
+    'cmd = Chr(34) & WScript.Arguments(0) & Chr(34) & " " & Chr(34) & WScript.Arguments(1) & Chr(34)',
+    'Do While fso.FileExists(WScript.Arguments(1))',
+    '    sh.Run cmd, 0, True',
+    '    WScript.Sleep 5000',
+    'Loop'
 )
 [System.IO.File]::WriteAllLines($vbsPath, $vbsLines, [System.Text.Encoding]::ASCII)
 

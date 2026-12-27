@@ -26,7 +26,7 @@ export interface Opportunity extends SfRecord {
 
 // ── Proxy health / auth ─────────────────────────────────────────────────────
 
-export async function checkProxyHealth(): Promise<{ ok: boolean; authenticated: boolean; sfCliAvailable?: boolean; platform?: string }> {
+export async function checkProxyHealth(): Promise<{ ok: boolean; authenticated: boolean; sfCliAvailable?: boolean; platform?: string; certificate?: 'ok' | 'shared' | 'expiring' }> {
   try {
     const res = await fetch(`${PROXY_BASE}/api/health`);
     if (!res.ok) return { ok: false, authenticated: false };
@@ -34,6 +34,16 @@ export async function checkProxyHealth(): Promise<{ ok: boolean; authenticated: 
   } catch {
     return { ok: false, authenticated: false };
   }
+}
+
+export async function startCertificateUpdate(): Promise<void> {
+  const res = await fetch(`${PROXY_BASE}/api/cert/update`, { method: 'POST' });
+  if (!res.ok) throw new Error('Could not start the certificate update');
+}
+
+export async function getCertificateStatus(): Promise<{ certificate: string; pending: boolean; failed: boolean }> {
+  const res = await fetch(`${PROXY_BASE}/api/cert/status`);
+  return res.json();
 }
 
 export async function saveTokenToProxy(token: string): Promise<void> {

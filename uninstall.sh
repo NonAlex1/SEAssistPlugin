@@ -29,6 +29,16 @@ if [ -f "$PLIST_PATH" ]; then
   info "LaunchAgent removed."
 fi
 
+# Remove this Mac's certificate from the trust settings
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [ -f "$INSTALL_DIR/seassist-local.pem" ]; then
+  if node "$INSTALL_DIR/server.js" --remove-cert; then
+    info "Certificate removed."
+  else
+    warn "Could not remove the certificate. Delete 'SE Assist Local Proxy' in Keychain Access."
+  fi
+fi
+
 # Remove install directory
 if [ -d "$INSTALL_DIR" ]; then
   rm -rf "$INSTALL_DIR"

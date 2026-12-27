@@ -1,4 +1,5 @@
 const fs = require('fs');
+const crypto = require('crypto');
 const os = require('os');
 const https = require('https');
 const path = require('path');
@@ -19,7 +20,7 @@ const cors = require('cors');
 // Increment this integer each time proxy/server.js is changed.
 // The update checker reads this value from the raw GitHub file to decide
 // whether to apply an update.
-const VERSION = 5;
+const VERSION = 6;
 const UPDATE_URL = 'https://raw.githubusercontent.com/NonAlex1/SEAssistPlugin/main/proxy/server.js';
 
 function checkForUpdate() {
@@ -181,6 +182,158 @@ function repairWindowsLauncher() {
   }
 }
 
+// ── Certificate ───────────────────────────────────────────────────────────────
+// Each computer generates its own self-signed certificate for localhost and
+// trusts it for the current user, so the private key never leaves the machine.
+// Earlier installs share one certificate whose key was published. This lives in
+// server.js because self-update delivers only this file.
+const LOCAL_PEM = path.join(PROXY_DIR, 'seassist-local.pem'); // key + certificate
+const SHARED_CRT = path.join(PROXY_DIR, 'seassist.crt');
+const SHARED_KEY = path.join(PROXY_DIR, 'seassist.key');
+const SHARED_FINGERPRINT =
+  '5F:E3:DF:29:3B:1C:69:EF:18:F1:E2:47:75:00:40:9C:2A:2C:26:2B:8C:9C:E7:93:88:9C:2D:CE:3F:C4:58:BC';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Minimal DER encoding: just enough for one X.509 certificate.
+function der(tag, ...parts) {
+  const body = Buffer.concat(parts);
+  const length = [];
+  for (let n = body.length; n > 0; n >>= 8) length.unshift(n & 0xff);
+  const header = body.length < 128 ? [tag, body.length] : [tag, 0x80 | length.length, ...length];
+  return Buffer.concat([Buffer.from(header), body]);
+}
+const seq = (...parts) => der(0x30, ...parts);
+const bytes = (...values) => Buffer.from(values);
+function oid(dotted) {
+  const [first, second, ...rest] = dotted.split('.').map(Number);
+  const out = [first * 40 + second];
+  for (let n of rest) {
+    const group = [n & 0x7f];
+    while ((n >>= 7)) group.unshift(0x80 | (n & 0x7f));
+    out.push(...group);
+  }
+  return der(0x06, Buffer.from(out));
+}
+const utcTime = (date) =>
+  der(0x17, Buffer.from(date.toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z'));
+
+function createCertificate() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const algorithm = seq(oid('1.2.840.113549.1.1.11'), der(0x05)); // SHA-256 with RSA
+  const name = seq(der(0x31, seq(oid('2.5.4.3'), der(0x0c, Buffer.from('SE Assist Local Proxy')))));
+  const serial = crypto.randomBytes(16);
+  serial[0] = (serial[0] & 0x3f) | 0x40; // positive, no leading zero
+  const notBefore = new Date(Date.now() - DAY_MS);
+  const notAfter = new Date(notBefore.getTime() + 825 * DAY_MS); // Apple's limit
+  const critical = der(0x01, bytes(0xff));
+  const extension = (id, value, ...flags) => seq(oid(id), ...flags, der(0x04, value));
+  const extensions = seq(
+    extension('2.5.29.19', seq(), critical),                               // not a CA
+    extension('2.5.29.15', der(0x03, bytes(5, 0xa0)), critical),           // signature, key encipherment
+    extension('2.5.29.37', seq(oid('1.3.6.1.5.5.7.3.1'))),                 // server authentication
+    extension('2.5.29.17', seq(der(0x82, Buffer.from('localhost')), der(0x87, bytes(127, 0, 0, 1)))),
+  );
+  const tbs = seq(
+    der(0xa0, der(0x02, bytes(2))), der(0x02, serial), algorithm, name,
+    seq(utcTime(notBefore), utcTime(notAfter)), name,
+    publicKey.export({ type: 'spki', format: 'der' }), der(0xa3, extensions),
+  );
+  const signature = crypto.sign('sha256', tbs, privateKey);
+  const cert = seq(tbs, algorithm, der(0x03, bytes(0), signature));
+  return {
+    cert: `-----BEGIN CERTIFICATE-----\n${cert.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`,
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  };
+}
+
+const thumbprint = (certFile) =>
+  new crypto.X509Certificate(fs.readFileSync(certFile)).fingerprint.replace(/:/g, '');
+const loginKeychain = () => path.join(os.homedir(), 'Library', 'Keychains', 'login.keychain-db');
+
+// Both systems ask the user to confirm before they add a trusted certificate.
+function trustCertificate(certFile) {
+  if (process.platform === 'darwin') {
+    return run('security', ['add-trusted-cert', '-r', 'trustRoot', '-p', 'ssl', '-k', loginKeychain(), certFile],
+      { windowsHide: false });
+  }
+  if (process.platform === 'win32') {
+    return run('certutil', ['-user', '-addstore', 'Root', certFile], { windowsHide: false });
+  }
+  return Promise.reject(new Error(`Cannot trust a certificate on ${process.platform}`));
+}
+
+function isTrusted(certFile) {
+  const check = process.platform === 'win32'
+    ? run('certutil', ['-user', '-store', 'Root', thumbprint(certFile)])
+    : run('security', ['verify-cert', '-c', certFile, '-p', 'ssl', '-n', 'localhost', '-L']);
+  return check.then(() => true, () => false);
+}
+
+function activeCertificate() {
+  if (fs.existsSync(LOCAL_PEM)) {
+    const pem = fs.readFileSync(LOCAL_PEM);
+    return { cert: pem, key: pem };
+  }
+  if (fs.existsSync(SHARED_CRT) && fs.existsSync(SHARED_KEY)) {
+    return { cert: fs.readFileSync(SHARED_CRT), key: fs.readFileSync(SHARED_KEY) };
+  }
+  return null;
+}
+
+// 'shared' and 'expiring' make the task pane offer an update.
+function certificateStatus() {
+  try {
+    const cert = new crypto.X509Certificate(activeCertificate().cert);
+    if (cert.fingerprint256 === SHARED_FINGERPRINT) return 'shared';
+    return Date.parse(cert.validTo) - Date.now() < 30 * DAY_MS ? 'expiring' : 'ok';
+  } catch {
+    return 'ok';
+  }
+}
+
+// The new certificate replaces the old one only after the system trusts it, so a
+// cancelled or blocked prompt leaves the proxy working as before.
+async function setupCertificate() {
+  const pendingCrt = path.join(PROXY_DIR, 'pending.crt');
+  const pendingPem = path.join(PROXY_DIR, 'pending.pem');
+  if (fs.existsSync(LOCAL_PEM) && certificateStatus() === 'ok') {
+    fs.writeFileSync(pendingCrt, new crypto.X509Certificate(fs.readFileSync(LOCAL_PEM)).toString());
+    const trusted = await isTrusted(pendingCrt);
+    fs.rmSync(pendingCrt, { force: true });
+    if (trusted) return;
+  }
+  try {
+    const { cert, key } = createCertificate();
+    fs.writeFileSync(pendingCrt, cert);
+    fs.writeFileSync(pendingPem, key + cert, { mode: 0o600 });
+    await trustCertificate(pendingCrt);
+    if (!(await isTrusted(pendingCrt))) throw new Error('The certificate was not trusted');
+    fs.renameSync(pendingPem, LOCAL_PEM);
+    fs.rmSync(SHARED_CRT, { force: true });
+    fs.rmSync(SHARED_KEY, { force: true });
+  } finally {
+    fs.rmSync(pendingCrt, { force: true });
+    fs.rmSync(pendingPem, { force: true });
+  }
+}
+
+async function removeCertificate() {
+  if (!fs.existsSync(LOCAL_PEM)) return;
+  const crt = path.join(PROXY_DIR, 'remove.crt');
+  fs.writeFileSync(crt, new crypto.X509Certificate(fs.readFileSync(LOCAL_PEM)).toString());
+  try {
+    const sha1 = thumbprint(crt);
+    if (process.platform === 'win32') {
+      await run('certutil', ['-user', '-delstore', 'Root', sha1], { windowsHide: false });
+    } else if (process.platform === 'darwin') {
+      await run('security', ['remove-trusted-cert', crt], {});
+      await run('security', ['delete-certificate', '-Z', sha1, loginKeychain()], {});
+    }
+  } finally {
+    fs.rmSync(crt, { force: true });
+  }
+}
+
 const SF_ORG_ALIAS = 'seassist-plugin';
 const SF_INSTANCE_URL = 'https://extremesaas.my.salesforce.com';
 
@@ -293,7 +446,42 @@ app.use(express.json());
 
 app.get('/api/health', (_req, res) => {
   const sfBin = findSfCli();
-  res.json({ ok: true, authenticated: !!sessionToken, sfCliAvailable: !!sfBin, platform: process.platform });
+  res.json({
+    ok: true,
+    authenticated: !!sessionToken,
+    sfCliAvailable: !!sfBin,
+    platform: process.platform,
+    certificate: IS_INSTALLED ? certificateStatus() : 'ok',
+  });
+});
+
+// ── Certificate update ──────────────────────────────────────────────────────
+
+let certUpdate = { pending: false, failed: false };
+
+app.get('/api/cert/status', (_req, res) => {
+  res.json({ certificate: certificateStatus(), ...certUpdate });
+});
+
+app.post('/api/cert/update', (req, res) => {
+  // CORS does not stop another website from sending a bare POST, which would
+  // raise a system trust prompt, so require the add-in's origin.
+  if (!ALLOWED_ORIGINS.includes(req.headers.origin)) return res.status(403).json({ error: 'Origin not allowed' });
+  if (!IS_INSTALLED) return res.status(409).json({ error: 'Not an installed proxy' });
+  res.status(202).json({ ok: true });
+  if (certUpdate.pending) return;
+
+  certUpdate = { pending: true, failed: false };
+  setupCertificate()
+    .then(() => {
+      httpsServer.setSecureContext(activeCertificate()); // no restart needed
+      certUpdate = { pending: false, failed: false };
+      console.log('[cert] Now using this computer\'s own certificate.');
+    })
+    .catch((e) => {
+      certUpdate = { pending: false, failed: true };
+      console.error('[cert] Update failed:', e.message);
+    });
 });
 
 // ── SF CLI OAuth flow ───────────────────────────────────────────────────────
@@ -412,31 +600,39 @@ app.use('/api/sf', (req, res) => {
   sfReq.end();
 });
 
-// ── Start (HTTPS using PKI-signed certificate) ──────────────────────────────
+// ── Start (HTTPS) ───────────────────────────────────────────────────────────
 
-const certFile  = path.join(PROXY_DIR, 'seassist.crt');
-const keyFile   = path.join(PROXY_DIR, 'seassist.key');
+let httpsServer;
 
-if (!fs.existsSync(certFile) || !fs.existsSync(keyFile)) {
-  console.error(`Certificate or key not found in ${PROXY_DIR}.`);
-  console.error('Expected: seassist.crt and seassist.key');
-  process.exit(1);
+function startServer() {
+  const certificate = activeCertificate();
+  if (!certificate) {
+    console.error(`No certificate found in ${PROXY_DIR}. Run the SE Assist installer again.`);
+    process.exit(1);
+  }
+  httpsServer = https.createServer(certificate, app);
+
+  httpsServer.listen(PORT, '127.0.0.1', () => {
+    console.log(`SE Assist proxy v${VERSION} listening on https://127.0.0.1:${PORT}`);
+    console.log(`Authenticated: ${!!sessionToken}`);
+
+    // Check for update 10 s after startup (non-blocking), then every 6 hours
+    setTimeout(checkForUpdate, 10_000);
+    setInterval(checkForUpdate, 6 * 60 * 60 * 1000);
+
+    repairWindowsLauncher();
+    setTimeout(refreshDependencies, 30_000);
+    setInterval(refreshDependencies, 6 * 60 * 60 * 1000);
+  });
 }
 
-const httpsServer = require('https').createServer(
-  { cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile) },
-  app
-);
-
-httpsServer.listen(PORT, '127.0.0.1', () => {
-  console.log(`SE Assist proxy v${VERSION} listening on https://127.0.0.1:${PORT}`);
-  console.log(`Authenticated: ${!!sessionToken}`);
-
-  // Check for update 10 s after startup (non-blocking), then every 6 hours
-  setTimeout(checkForUpdate, 10_000);
-  setInterval(checkForUpdate, 6 * 60 * 60 * 1000);
-
-  repairWindowsLauncher();
-  setTimeout(refreshDependencies, 30_000);
-  setInterval(refreshDependencies, 6 * 60 * 60 * 1000);
-});
+// The installers and uninstallers call these; otherwise serve.
+const command = { '--setup-cert': setupCertificate, '--remove-cert': removeCertificate }[process.argv[2]];
+if (command) {
+  command().catch((e) => {
+    console.error(e.message);
+    process.exitCode = 1;
+  });
+} else {
+  startServer();
+}
